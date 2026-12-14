@@ -1,0 +1,76 @@
+"""Experimental recoloring, not restoration of normal color vision."""
+import numpy as np
+NORMAL="NORMAL"
+PROTANOPIA="PROTANOPIA"
+DEUTERANOPIA="DEUTERANOPIA"
+TRITANOPIA="TRITANOPIA"
+CVD_MATRICES = {
+    PROTANOPIA: np.array(
+        [
+            [0.152286, 1.052583, -0.204868],
+            [0.114503, 0.786281, 0.099216],
+            [-0.003882, -0.048116, 1.051998],
+        ],
+        dtype=np.float32,
+    ),
+
+    DEUTERANOPIA: np.array(
+        [
+            [0.367322, 0.860646, -0.227968],
+            [0.280085, 0.672501, 0.047413],
+            [-0.011820, 0.042940, 0.968881],
+        ],
+        dtype=np.float32,
+    ),
+
+    TRITANOPIA: np.array(
+        [
+            [1.255528, -0.076749, -0.178779],
+            [-0.078411, 0.930809, 0.147602],
+            [0.004733, 0.691367, 0.303900],
+        ],
+        dtype=np.float32,
+    ),
+}
+
+
+
+MODES = ('NORMAL', 'PROTANOPIA', 'DEUTERANOPIA', 'TRITANOPIA')
+# Heuristic redistribution of simulated lost RGB differences.
+# These weights are experimental, not a personalized clinical model.
+REDISTRIBUTION = {
+    PROTANOPIA: np.array([[0,0,0], [.7,1,0], [.7,0,1]], np.float32),
+    DEUTERANOPIA: np.array([[1,.7,0], [0,0,0], [0,.7,1]], np.float32),
+    TRITANOPIA: np.array([[1,0,.7], [0,1,.7], [0,0,0]], np.float32),
+}
+
+def srgb_to_linear(rgb):
+    return np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
+
+def linear_to_srgb(rgb):
+    rgb = np.clip(rgb, 0, 1)
+    return np.where(rgb <= .0031308, rgb * 12.92, 1.055 * rgb ** (1 / 2.4) - .055)
+
+_VALUES = srgb_to_linear(np.arange(256, dtype=np.float32) / 255)
+
+def enhance(frame_bgr, mode='NORMAL', strength=.5):
+    """Preserve original exactly in NORMAL/zero; otherwise redistribute error.
+
+    Matrix simulation is used only to estimate a difference; we do not show
+    the simulated deficiency to the user. No pseudoinverse is used.
+    Final clipping can lose detail and improvements are not guaranteed.
+    """
+    if mode not in MODES:
+        raise ValueError('Unknown vision profile')
+    if not np.isfinite(strength) or not 0 <= strength <= 1:
+        raise ValueError('Strength must be finite and between 0 and 1')
+    if frame_bgr.dtype != np.uint8 or frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
+        raise ValueError('Expected HxWx3 uint8 BGR image')
+    if mode == NORMAL or strength == 0:
+        return frame_bgr.copy()
+    linear = _VALUES[frame_bgr[..., ::-1]]
+    simulated = np.clip(linear @ CVD_MATRICES[mode].T, 0, 1)
+    difference = linear - simulated
+    adjusted = linear + strength * (difference @ REDISTRIBUTION[mode].T)
+    rgb = np.rint(linear_to_srgb(adjusted) * 255).astype(np.uint8)
+    return np.ascontiguousarray(rgb[..., ::-1])
