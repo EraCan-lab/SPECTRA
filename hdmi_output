@@ -1,0 +1,186 @@
+import ctypes, fcntl, mmap, os, struct, sys
+import numpy as np
+import cv2
+
+def require_opencv():
+    pass
+
+def fit_to_canvas(frame_bgr: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Масштабирует кадр без искажения пропорций, добавляя чёрные поля."""
+    require_opencv()
+    target_width, target_height = size
+    height, width = frame_bgr.shape[:2]
+    scale = min(target_width / width, target_height / height)
+    new_width = max(1, int(round(width * scale)))
+    new_height = max(1, int(round(height * scale)))
+    interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    resized = cv2.resize(frame_bgr, (new_width, new_height), interpolation=interpolation)
+    canvas = np.zeros((target_height, target_width, 3), dtype=np.uint8)
+    x = (target_width - new_width) // 2
+    y = (target_height - new_height) // 2
+    canvas[y : y + new_height, x : x + new_width] = resized
+    return canvas
+
+
+class FBBitfield(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in ("offset", "length", "msb_right")]
+
+
+class FBVar(ctypes.Structure):
+    # Linux UAPI linux/fb.h: fixed-width integers, including on 64-bit systems.
+    _fields_ = (
+        [(n, ctypes.c_uint32) for n in (
+            "xres", "yres", "xres_virtual", "yres_virtual", "xoffset", "yoffset",
+            "bits_per_pixel", "grayscale")]
+        + [(n, FBBitfield) for n in ("red", "green", "blue", "transp")]
+        + [(n, ctypes.c_uint32) for n in (
+            "nonstd", "activate", "height", "width", "accel_flags", "pixclock",
+            "left_margin", "right_margin", "upper_margin", "lower_margin",
+            "hsync_len", "vsync_len", "sync", "vmode", "rotate", "colorspace")]
+        + [("reserved", ctypes.c_uint32 * 4)]
+    )
+
+
+class FBFix(ctypes.Structure):
+    # smem_start/mmio_start use native unsigned long (32 or 64 bits).
+    _fields_ = [
+        ("id", ctypes.c_char * 16), ("smem_start", ctypes.c_ulong),
+        ("smem_len", ctypes.c_uint32), ("type", ctypes.c_uint32),
+        ("type_aux", ctypes.c_uint32), ("visual", ctypes.c_uint32),
+        ("xpanstep", ctypes.c_uint16), ("ypanstep", ctypes.c_uint16),
+        ("ywrapstep", ctypes.c_uint16), ("line_length", ctypes.c_uint32),
+        ("mmio_start", ctypes.c_ulong), ("mmio_len", ctypes.c_uint32),
+        ("accel", ctypes.c_uint32), ("capabilities", ctypes.c_uint16),
+        ("reserved", ctypes.c_uint16 * 2),
+    ]
+
+
+def read_fb_info(fd: int, request: int, cls):
+    buffer = bytearray(ctypes.sizeof(cls))
+    fcntl.ioctl(fd, request, buffer, True)
+    return cls.from_buffer_copy(buffer)
+
+
+def validate_fb(fix: FBFix, var: FBVar) -> None:
+    if sys.byteorder != "little":
+        raise RuntimeError("Поддерживаются только little-endian системы Raspberry Pi")
+    if fix.type != 0 or fix.visual != 2 or var.grayscale or var.nonstd:
+        raise RuntimeError("Нужен framebuffer PACKED_PIXELS / TRUECOLOR")
+    if var.bits_per_pixel not in (16, 24, 32):
+        raise RuntimeError(f"Неподдерживаемый формат: {var.bits_per_pixel} бит")
+    mask = 0
+    for name in ("red", "green", "blue", "transp"):
+        field = getattr(var, name)
+        if name != "transp" and field.length == 0:
+            raise RuntimeError("Framebuffer без RGB-каналов")
+        if field.msb_right or field.length > 16 or field.offset + field.length > var.bits_per_pixel:
+            raise RuntimeError("Неподдерживаемое расположение каналов framebuffer")
+        bits = ((1 << field.length) - 1) << field.offset
+        if mask & bits:
+            raise RuntimeError("Пересекающиеся цветовые каналы framebuffer")
+        mask |= bits
+    if not var.xres or not var.yres or var.xres > 8192 or var.yres > 8192:
+        raise RuntimeError("Недопустимое разрешение framebuffer")
+    if var.xoffset + var.xres > var.xres_virtual or var.yoffset + var.yres > var.yres_virtual:
+        raise RuntimeError("Видимая область выходит за виртуальный экран")
+    pixel_bytes = var.bits_per_pixel // 8
+    end_x = (var.xoffset + var.xres) * pixel_bytes
+    end = (var.yoffset + var.yres - 1) * fix.line_length + end_x
+    if end_x > fix.line_length or end > fix.smem_len:
+        raise RuntimeError("Размер видеопамяти не соответствует видимой области")
+
+
+def pack_bgr(frame: np.ndarray, var: FBVar) -> np.ndarray:
+    """RGB/BGR -> native framebuffer bytes, including RGB565 and XRGB8888."""
+    packed = np.zeros(frame.shape[:2], dtype=np.uint32)
+    for channel, name in enumerate(("blue", "green", "red")):
+        field = getattr(var, name)
+        maximum = (1 << field.length) - 1
+        value = (frame[..., channel].astype(np.uint32) * maximum + 127) // 255
+        packed |= value << field.offset
+    if var.transp.length:
+        packed |= np.uint32(((1 << var.transp.length) - 1) << var.transp.offset)
+    pixels = packed.astype("<u4", copy=False).view(np.uint8).reshape(*frame.shape[:2], 4)
+    return np.ascontiguousarray(pixels[..., :var.bits_per_pixel // 8])
+
+
+class ConsoleGraphics:
+    """Prevents Linux text/cursor from overwriting the image; restores VT on exit."""
+    def __init__(self, path: str):
+        self.fd = None
+        self.previous_mode = 0
+        if not path.startswith("/dev/tty") or not path[8:].isdigit() or int(path[8:]) < 1:
+            raise ValueError("--tty должен выглядеть как /dev/tty1")
+        fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        try:
+            state = bytearray(6)
+            fcntl.ioctl(fd, 0x5603, state, True)  # VT_GETSTATE
+            active = struct.unpack("=HHH", state)[0]
+            if active != int(path[8:]):
+                raise RuntimeError(f"Активна tty{active}. Перейдите в {path} или задайте --tty /dev/tty{active}")
+            mode = bytearray(4)
+            fcntl.ioctl(fd, 0x4B3B, mode, True)  # KDGETMODE
+            self.previous_mode = struct.unpack("=I", mode)[0]
+            if self.previous_mode != 0:
+                raise RuntimeError("Консоль занята графикой. Сначала завершите графический рабочий стол")
+            fcntl.ioctl(fd, 0x4B3A, 1)  # KDSETMODE / KD_GRAPHICS
+            self.fd = fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                fcntl.ioctl(self.fd, 0x4B3A, self.previous_mode)
+            finally:
+                os.close(self.fd)
+                self.fd = None
+
+
+class DisplaySink:
+    """Direct fbdev output. No GUI, no imshow, no hardcoded color byte order."""
+    def __init__(self, path: str, brightness: float, probe: bool = False):
+        self.fd = None
+        self.memory = None
+        self.pixels = None
+        self.brightness = brightness
+        try:
+            self.fd = os.open(path, os.O_RDONLY if probe else os.O_RDWR)
+            self.fix = read_fb_info(self.fd, 0x4602, FBFix)
+            self.var = read_fb_info(self.fd, 0x4600, FBVar)
+            validate_fb(self.fix, self.var)
+            self.size = (int(self.var.xres), int(self.var.yres))
+            print(f"Framebuffer {path}: {self.size[0]}x{self.size[1]}, "
+                  f"{self.var.bits_per_pixel} бит, stride={self.fix.line_length}, "
+                  f"driver={bytes(self.fix.id).decode(errors='replace')}", flush=True)
+            if probe:
+                return
+            self.memory = mmap.mmap(self.fd, self.fix.smem_len, flags=mmap.MAP_SHARED,
+                                    prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            bpp = self.var.bits_per_pixel // 8
+            offset = self.var.yoffset * self.fix.line_length + self.var.xoffset * bpp
+            self.pixels = np.ndarray((self.var.yres, self.var.xres, bpp), dtype=np.uint8,
+                                     buffer=self.memory, offset=offset,
+                                     strides=(self.fix.line_length, bpp, 1))
+        except BaseException:
+            self.close()
+            raise
+
+    def show(self, frame_bgr: np.ndarray) -> None:
+        canvas = fit_to_canvas(frame_bgr, self.size)
+        canvas = np.rint(canvas.astype(np.float32) * self.brightness).astype(np.uint8)
+        self.pixels[:] = pack_bgr(canvas, self.var)
+
+    def close(self):
+        # Release the NumPy view before closing mmap.
+        if self.pixels is not None:
+            self.pixels[:] = 0
+            self.pixels = None
+        if self.memory is not None:
+            self.memory.close()
+            self.memory = None
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
