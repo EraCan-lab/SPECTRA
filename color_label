@@ -1,0 +1,97 @@
+"""Heuristic camera color naming. No object or traffic-light detection."""
+import time
+import cv2
+import numpy as np
+
+NAMES = ('BLACK', 'WHITE', 'GRAY', 'RED', 'ORANGE', 'YELLOW',
+         'GREEN', 'CYAN', 'BLUE', 'PURPLE', 'PINK', 'BROWN')
+
+
+def classify_patch(frame_bgr, radius=12):
+    """Return dominant center color or UNCERTAIN; thresholds are uncalibrated.
+
+    HSV hue uses OpenCV range 0..179. Boundary pixels remain unclassified.
+    Fractions below are agreement rules, not statistical confidence scores.
+    """
+    h, w = frame_bgr.shape[:2]
+    if h == 0 or w == 0:
+        return 'UNCERTAIN'
+    cy, cx = h // 2, w // 2
+    patch = frame_bgr[max(0, cy-radius):min(h, cy+radius+1),
+                      max(0, cx-radius):min(w, cx+radius+1)]
+    hsv = cv2.cvtColor(np.ascontiguousarray(patch), cv2.COLOR_BGR2HSV)
+    hue, saturation, value = (hsv[..., i].astype(float) for i in range(3))
+    labels = np.full(hue.shape, -1, dtype=np.int8)
+    labels[value <= 30] = 0
+    neutral = (saturation <= 30) & (value >= 45)
+    labels[neutral & (value >= 215)] = 1
+    labels[neutral & (value <= 195)] = 2
+    colored = (saturation >= 65) & (value >= 65)
+    ranges = [(3, ((hue <= 5) | (hue >= 175))),
+              (4, (hue >= 9) & (hue <= 18)),
+              (5, (hue >= 23) & (hue <= 33)),
+              (6, (hue >= 39) & (hue <= 82)),
+              (7, (hue >= 87) & (hue <= 98)),
+              (8, (hue >= 104) & (hue <= 128)),
+              (9, (hue >= 134) & (hue <= 150)),
+              (10, (hue >= 156) & (hue <= 169))]
+    for index, mask in ranges:
+        labels[colored & mask] = index
+    # Brown/pink are approximate brightness/saturation-dependent categories.
+    labels[colored & (hue >= 9) & (hue <= 23) & (value <= 145)] = 11
+    labels[colored & ((hue <= 5) | (hue >= 156)) &
+           (saturation <= 155) & (value >= 190)] = 10
+    valid = labels[labels >= 0]
+    if not valid.size:
+        return 'UNCERTAIN'
+    counts = np.bincount(valid, minlength=len(NAMES))
+    winner = int(np.argmax(counts))
+    if counts[winner] / labels.size < .80:
+        return 'UNCERTAIN'
+    # Strong gradients/highlights/shadows can conceal multiple surfaces.
+    if np.percentile(value, 90) - np.percentile(value, 10) > 65:
+        return 'UNCERTAIN'
+    return NAMES[winner]
+
+
+class ColorTracker:
+    def __init__(self, settle_seconds=.3, max_gap=.5):
+        self.settle_seconds = settle_seconds
+        self.max_gap = max_gap
+        self.candidate = None
+        self.since = None
+        self.last_time = None
+        self.count = 0
+
+    def update(self, frame_bgr, now=None):
+        now = time.monotonic() if now is None else now
+        name = classify_patch(frame_bgr)
+        gap = self.last_time is not None and (now-self.last_time > self.max_gap or now < self.last_time)
+        self.last_time = now
+        if name == 'UNCERTAIN':
+            self.candidate, self.since, self.count = None, None, 0
+            return name
+        if gap or name != self.candidate:
+            self.candidate, self.since, self.count = name, now, 1
+        else:
+            self.count += 1
+        # Never retain a previous color while waiting for a new one.
+        if self.count < 3 or now-self.since < self.settle_seconds:
+            return 'UNCERTAIN'
+        return name
+
+
+def draw_color_label(frame_bgr, name, compare=False):
+    """Draw after orientation/composition so text stays readable."""
+    h, w = frame_bgr.shape[:2]
+    centers = [(w//4, h//2), (3*w//4, h//2)] if compare else [(w//2, h//2)]
+    text = 'CENTER: ' + name
+    scale = max(.45, min(1.0, w/1000))
+    (tw, th), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+    x, y = 10, h-15
+    cv2.rectangle(frame_bgr, (x-5, y-th-8), (min(w-1, x+tw+5), min(h-1, y+baseline+5)), (0,0,0), -1)
+    cv2.putText(frame_bgr, text, (x,y), cv2.FONT_HERSHEY_SIMPLEX, scale, (255,255,255), 2, cv2.LINE_AA)
+    for center in centers:
+        cv2.drawMarker(frame_bgr, center, (0,0,0), cv2.MARKER_CROSS, 24, 4)
+        cv2.drawMarker(frame_bgr, center, (255,255,255), cv2.MARKER_CROSS, 24, 1)
+    return frame_bgr
